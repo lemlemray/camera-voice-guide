@@ -57,7 +57,7 @@
 <body>
 <header>
   <h1>カメラが話す</h1>
-  <p>目の前のものを、AIが音声で説明します。<br>下の大きなボタンを押すだけです。</p>
+  <p>目の前のものを、AIが音声で説明します。<br>下の大きなボタンを押すだけです。「ここはどこ」で今いる場所も分かります。</p>
 </header>
 
 <div id="cameraWrap">
@@ -77,6 +77,15 @@
     <button id="repeatBtn" type="button">もう一度聞く</button>
   </div>
   <div class="row">
+    <button id="whereBtn" type="button">ここはどこ</button>
+    <button id="shareLocBtn" type="button">場所を共有する</button>
+  </div>
+  <div class="row" id="shareLinks" style="display:none">
+    <button id="lineShareBtn" type="button">LINEで送る</button>
+    <button id="mailShareBtn" type="button">メールで送る</button>
+    <button id="copyLocBtn" type="button">リンクをコピー</button>
+  </div>
+  <div class="row">
     <button id="autoBtn" type="button" aria-pressed="false">自動で説明：切</button>
     <button id="voiceBtn" type="button" aria-pressed="false">声で操作：切</button>
     <button id="stopBtn" type="button">声を止める</button>
@@ -86,6 +95,7 @@
 <footer>
   写真や映像は、外部のサーバーに送りません。AIの認識は、この端末の中で行います。<br>
   初めて開くときだけ、AIの読み込みにネット接続と少し時間が必要です。<br>
+  位置情報は、「ここはどこ」か「場所を共有する」を押したときだけ取得します。住所を調べるため、そのときだけ座標を地図サービス（OpenStreetMap）へ送ります。場所の共有は、あなたが送る相手を選んだときだけ行われ、自動では送りません。このページを閉じている間は、位置を追い続けることはできません。<br>
   説明は目安です。道路を渡るときなどは、白杖や周りの方の助けと合わせて使ってください。
 </footer>
 
@@ -188,6 +198,37 @@ function analyzeFrame(ctx, w, h) {
   const colors = Object.entries(counts).sort((a,b)=>b[1]-a[1])
     .filter(([,c]) => c / n > 0.16).map(([name]) => name);
   return { brightness: n ? sum / n : null, colors };
+}
+
+// ---------- 場所の説明文を作る（テスト可能な純粋関数） ----------
+// addr: Nominatimのaddressオブジェクト, displayName: 表示名（予備）, accuracy: メートル
+function buildLocationSpeech(addr, displayName, accuracy) {
+  let place = "";
+  if (addr) {
+    const area = addr.quarter || addr.suburb || addr.neighbourhood || addr.hamlet || "";
+    const city = addr.city || addr.town || addr.village || addr.county || "";
+    const pref = addr.province || addr.state || "";
+    const road = addr.road || "";
+    place = [pref, city, area, road].filter((v, i, a) => v && a.indexOf(v) === i).join("");
+  }
+  if (!place && displayName) {
+    place = displayName.split(",").map(s => s.trim())
+      .filter(s => s && s !== "日本" && !/^[0-9]{3}-[0-9]{4}$/.test(s))
+      .reverse().join("");
+  }
+  let text = place
+    ? "今いる場所は、" + place + "の付近です。"
+    : "住所は分かりませんでしたが、位置は取れました。";
+  if (typeof accuracy === "number" && isFinite(accuracy)) {
+    const m = Math.round(accuracy);
+    text += m <= 50
+      ? "位置の精度は、およそ" + m + "メートルです。"
+      : "位置の精度は、およそ" + m + "メートルで、少し誤差が大きいです。建物の外に出ると、よくなることがあります。";
+  }
+  return text;
+}
+function mapsUrl(lat, lon) {
+  return "https://www.google.com/maps?q=" + lat.toFixed(6) + "," + lon.toFixed(6);
 }
 
 // ---------- 状態 ----------
@@ -295,6 +336,63 @@ async function readText() {
   }
 }
 
+// ---------- 位置情報（ここはどこ／場所を共有） ----------
+let lastLocation = null, locBusy = false;
+
+async function fetchAddress(lat, lon) {
+  const url = "https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=" + lat + "&lon=" + lon + "&zoom=18&addressdetails=1&accept-language=ja";
+  const res = await fetch(url);
+  if (!res.ok) throw new Error("reverse geocode failed");
+  return await res.json();
+}
+
+function getLocation(onDone) {
+  if (locBusy) return;
+  if (!("geolocation" in navigator)) { speak("この端末では、位置情報が使えません。"); return; }
+  locBusy = true; vibrate(60); setStatus("場所を調べています…");
+  speak("場所を調べています。少しお待ちください。");
+  navigator.geolocation.getCurrentPosition(async pos => {
+    const lat = pos.coords.latitude, lon = pos.coords.longitude, acc = pos.coords.accuracy;
+    let addr = null, display = "";
+    try {
+      const data = await fetchAddress(lat, lon);
+      addr = data.address || null; display = data.display_name || "";
+    } catch(e) { /* 住所が取れなくても、座標と地図リンクで共有はできる */ }
+    const speechText = buildLocationSpeech(addr, display, acc);
+    const url = mapsUrl(lat, lon);
+    lastLocation = { lat, lon, accuracy: acc, addressText: speechText, mapsUrl: url,
+      shareText: "私の今いる場所：" + speechText.replace("今いる場所は、", "") + "\n地図：" + url };
+    locBusy = false; setStatus("場所が分かりました"); vibrate([80,60,80]);
+    $("shareLinks").style.display = "flex";
+    speak(speechText + "下に、LINEとメールで送るボタンが出ました。「場所を共有する」を押すと、送る相手を選べます。");
+    if (onDone) onDone(lastLocation);
+  }, err => {
+    locBusy = false; setStatus("場所が分かりませんでした");
+    if (err && err.code === 1) speak("位置情報が許可されていません。ブラウザの設定で、このサイトの位置情報を「許可」にしてから、もう一度押してください。");
+    else if (err && err.code === 3) speak("場所を取るのに時間がかかりすぎました。建物の外や、窓の近くで、もう一度試してください。");
+    else speak("場所が分かりませんでした。少し待ってから、もう一度試してください。");
+  }, { enableHighAccuracy: true, timeout: 15000, maximumAge: 30000 });
+}
+
+async function shareLocation() {
+  if (!lastLocation) { getLocation(() => shareLocation()); return; }
+  const data = { title: "私の今いる場所", text: lastLocation.shareText, url: lastLocation.mapsUrl };
+  if (navigator.share) {
+    try { await navigator.share(data); setStatus("共有の画面を開きました"); }
+    catch(e) { /* 共有画面でやめた場合は何もしない */ }
+  } else {
+    const copied = await copyLocationText();
+    speak(copied
+      ? "共有の仕組みがこの端末にはないため、場所の文と地図のリンクをコピーしました。LINEやメールに貼って送ってください。下のLINEで送る、メールで送るボタンも使えます。"
+      : "下のLINEで送る、メールで送るボタンを押して送ってください。");
+  }
+}
+async function copyLocationText() {
+  if (!lastLocation) { speak("まず「ここはどこ」を押して、場所を調べてください。"); return false; }
+  try { await navigator.clipboard.writeText(lastLocation.shareText); return true; }
+  catch(e) { return false; }
+}
+
 // ---------- 声で操作 ----------
 function toggleVoice() {
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -303,7 +401,9 @@ function toggleVoice() {
   recog = new SR(); recog.lang = "ja-JP"; recog.continuous = true; recog.interimResults = false;
   recog.onresult = ev => {
     const said = ev.results[ev.results.length-1][0].transcript;
-    if (/文字|読んで|よんで/.test(said)) readText();
+    if (/場所を共有|共有して|場所を送|助けて/.test(said)) shareLocation();
+    else if (/ここはどこ|現在地|場所は|どこにいる/.test(said)) getLocation(null);
+    else if (/文字|読んで|よんで/.test(said)) readText();
     else if (/もう一度|くり返し|繰り返し/.test(said)) { if (lastText) speak(lastText); }
     else if (/止め|とめ|ストップ/.test(said)) speechSynthesis.cancel();
     else if (/説明|まわり|周り|何|なに/.test(said)) describe(false);
@@ -321,6 +421,24 @@ $("ocrBtn").addEventListener("click", ev => { ev.stopPropagation(); greet(); rea
 $("repeatBtn").addEventListener("click", ev => { ev.stopPropagation(); if (lastText) speak(lastText); else speak("まだ説明していません。"); });
 $("stopBtn").addEventListener("click", ev => { ev.stopPropagation(); if ("speechSynthesis" in window) speechSynthesis.cancel(); setStatus("声を止めました"); });
 $("voiceBtn").addEventListener("click", ev => { ev.stopPropagation(); toggleVoice(); });
+$("whereBtn").addEventListener("click", ev => { ev.stopPropagation(); greet(); getLocation(null); });
+$("shareLocBtn").addEventListener("click", ev => { ev.stopPropagation(); greet(); shareLocation(); });
+$("lineShareBtn").addEventListener("click", ev => {
+  ev.stopPropagation();
+  if (!lastLocation) { speak("まず「ここはどこ」を押して、場所を調べてください。"); return; }
+  window.open("https://line.me/R/msg/text/?" + encodeURIComponent(lastLocation.shareText), "_blank");
+});
+$("mailShareBtn").addEventListener("click", ev => {
+  ev.stopPropagation();
+  if (!lastLocation) { speak("まず「ここはどこ」を押して、場所を調べてください。"); return; }
+  location.href = "mailto:?subject=" + encodeURIComponent("私の今いる場所") + "&body=" + encodeURIComponent(lastLocation.shareText);
+});
+$("copyLocBtn").addEventListener("click", async ev => {
+  ev.stopPropagation();
+  const ok = await copyLocationText();
+  if (ok) speak("場所の文と地図のリンクを、コピーしました。送りたいアプリに貼ってください。");
+  else if (lastLocation) speak("コピーできませんでした。LINEで送る、メールで送るボタンをお使いください。");
+});
 $("autoBtn").addEventListener("click", ev => {
   ev.stopPropagation();
   if (autoTimer) {
