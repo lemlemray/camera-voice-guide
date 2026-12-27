@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>カメラが話す ― 目の前を音声で説明するアプリ</title>
+<meta name="description" content="視覚に障害のある方のために、カメラに映ったものをAIが認識して、日本語の音声で説明します。写真は外部に送りません。">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; }
+  body {
+    background: #000; color: #fff;
+    font-family: "Hiragino Kaku Gothic ProN", "Yu Gothic", "Noto Sans JP", sans-serif;
+    display: flex; flex-direction: column;
+    min-height: 100dvh;
+  }
+  header {
+    padding: 14px 16px 8px; text-align: center;
+  }
+  header h1 { font-size: 30px; letter-spacing: .08em; color: #ffd900; }
+  header p { font-size: 16px; color: #eee; margin-top: 4px; line-height: 1.5; }
+  #cameraWrap {
+    position: relative; margin: 8px 12px; border: 4px solid #ffd900; border-radius: 16px;
+    overflow: hidden; background: #111; min-height: 180px;
+  }
+  #video { width: 100%; display: block; max-height: 38dvh; object-fit: cover; background: #111; }
+  #status {
+    position: absolute; left: 0; right: 0; bottom: 0;
+    background: rgba(0,0,0,.78); color: #ffd900; font-size: 18px; font-weight: 700;
+    padding: 8px 12px; text-align: center;
+  }
+  #result {
+    margin: 4px 12px 8px; padding: 14px; border-radius: 12px;
+    background: #1a1a1a; border: 2px solid #444;
+    font-size: 22px; line-height: 1.7; min-height: 96px; white-space: pre-wrap;
+  }
+  #resultLabel { font-size: 14px; color: #ffd900; font-weight: 700; margin-bottom: 6px; }
+  .controls { padding: 4px 12px 10px; display: flex; flex-direction: column; gap: 10px; }
+  button {
+    font-family: inherit; cursor: pointer; border-radius: 16px; border: 3px solid #ffd900;
+    background: #ffd900; color: #000; font-weight: 800;
+    min-height: 76px; font-size: 26px; padding: 12px;
+    touch-action: manipulation; -webkit-tap-highlight-color: transparent;
+  }
+  button:focus-visible { outline: 5px solid #fff; outline-offset: 3px; }
+  button:active { transform: scale(.985); }
+  button[disabled] { opacity: .45; }
+  .row { display: flex; gap: 10px; }
+  .row button { flex: 1; min-height: 64px; font-size: 19px; background: #000; color: #ffd900; }
+  .row button.on { background: #ffd900; color: #000; }
+  #stopBtn { color: #ff8080; border-color: #ff8080; }
+  #stopBtn.on { background: #ff8080; color: #000; }
+  footer { padding: 6px 16px 18px; font-size: 14px; color: #bbb; line-height: 1.6; text-align: center; }
+  .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+</style>
+</head>
+<body>
+<header>
+  <h1>カメラが話す</h1>
+  <p>目の前のものを、AIが音声で説明します。<br>下の大きなボタンを押すだけです。</p>
+</header>
+
+<div id="cameraWrap">
+  <video id="video" autoplay playsinline muted aria-label="カメラの映像"></video>
+  <div id="status" role="status">準備しています…</div>
+</div>
+
+<section id="result" aria-live="polite" aria-label="説明の結果">
+  <div id="resultLabel">説明はここにも大きく出ます（目が不自由でない方の確認用）</div>
+  <div id="resultText">まだ説明していません。スマホを目の前に向けて、「まわりを説明する」ボタンを押してください。ボタンを押さなくても、画面のどこかを押しても説明します。</div>
+</section>
+
+<div class="controls">
+  <button id="describeBtn" type="button">まわりを説明する</button>
+  <div class="row">
+    <button id="ocrBtn" type="button">文字を読む</button>
+    <button id="repeatBtn" type="button">もう一度聞く</button>
+  </div>
+  <div class="row">
+    <button id="autoBtn" type="button" aria-pressed="false">自動で説明：切</button>
+    <button id="voiceBtn" type="button" aria-pressed="false">声で操作：切</button>
+    <button id="stopBtn" type="button">声を止める</button>
+  </div>
+</div>
+
+<footer>
+  写真や映像は、外部のサーバーに送りません。AIの認識は、この端末の中で行います。<br>
+  初めて開くときだけ、AIの読み込みにネット接続と少し時間が必要です。<br>
+  説明は目安です。道路を渡るときなどは、白杖や周りの方の助けと合わせて使ってください。
+</footer>
+
+<canvas id="canvas" class="sr" width="640" height="480"></canvas>
+
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.20.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.0.5/dist/tesseract.min.js"></script>
+<script>
+"use strict";
+
+// ---------- 物の名前（英語のAIラベル → 日本語） ----------
+const JA = {
+  "person":"人","bicycle":"自転車","car":"車","motorcycle":"バイク","airplane":"飛行機",
+  "bus":"バス","train":"電車","truck":"トラック","boat":"船","traffic light":"信号機",
+  "fire hydrant":"消火栓","stop sign":"一時停止の標識","parking meter":"パーキングメーター",
+  "bench":"ベンチ","bird":"鳥","cat":"猫","dog":"犬","horse":"馬","sheep":"羊","cow":"牛",
+  "elephant":"象","bear":"クマ","zebra":"シマウマ","giraffe":"キリン","backpack":"リュック",
+  "umbrella":"傘","handbag":"手提げかばん","tie":"ネクタイ","suitcase":"スーツケース",
+  "frisbee":"フリスビー","skis":"スキー板","snowboard":"スノーボード","sports ball":"ボール",
+  "kite":"たこ","baseball bat":"バット","baseball glove":"グローブ","skateboard":"スケートボード",
+  "surfboard":"サーフボード","tennis racket":"テニスラケット","bottle":"ボトル","wine glass":"ワイングラス",
+  "cup":"コップ","fork":"フォーク","knife":"ナイフ","spoon":"スプーン","bowl":"お椀",
+  "banana":"バナナ","apple":"りんご","sandwich":"サンドイッチ","orange":"オレンジ","broccoli":"ブロッコリー",
+  "carrot":"にんじん","hot dog":"ホットドッグ","pizza":"ピザ","donut":"ドーナツ","cake":"ケーキ",
+  "chair":"椅子","couch":"ソファ","potted plant":"鉢植えの植物","bed":"ベッド","dining table":"テーブル",
+  "toilet":"トイレ","tv":"テレビ","laptop":"ノートパソコン","mouse":"マウス","remote":"リモコン",
+  "keyboard":"キーボード","cell phone":"スマートフォン","microwave":"電子レンジ","oven":"オーブン",
+  "toaster":"トースター","sink":"流し台","refrigerator":"冷蔵庫","book":"本","clock":"時計",
+  "vase":"花瓶","scissors":"はさみ","teddy bear":"ぬいぐるみ","hair drier":"ドライヤー","toothbrush":"歯ブラシ"
+};
+
+// ---------- 説明文を作る（テスト可能な純粋関数） ----------
+// predictions: [{class, score, bbox:[x,y,w,h]}], frameW/frameH, brightness:0-255, colors:[名前,...]
+function buildDescription(predictions, frameW, frameH, brightness, colors) {
+  const parts = [];
+  const usable = (predictions || []).filter(p => p.score >= 0.45);
+  if (typeof brightness === "number") {
+    if (brightness < 35) parts.push("あたりは暗いようです。");
+    else if (brightness > 225) parts.push("あたりはとても明るいようです。");
+  }
+  if (!usable.length) {
+    parts.push("よく見えるものは、見つかりませんでした。カメラをゆっくり動かして、もう一度試してください。");
+  } else {
+    // 大きいもの（＝近い・目立つもの）から並べる
+    const sorted = usable.slice().sort((a,b) => (b.bbox[2]*b.bbox[3]) - (a.bbox[2]*a.bbox[3]));
+    const groups = new Map();
+    for (const p of sorted) {
+      const name = JA[p.class] || p.class;
+      if (!groups.has(name)) groups.set(name, []);
+      groups.get(name).push(p);
+    }
+    const lines = [];
+    for (const [name, items] of groups) {
+      const first = items[0];
+      const cx = (first.bbox[0] + first.bbox[2]/2) / frameW;
+      const area = (first.bbox[2]*first.bbox[3]) / (frameW*frameH);
+      const pos = cx < 0.36 ? "左の方" : (cx > 0.64 ? "右の方" : "正面");
+      const dist = area > 0.22 ? "すぐ近く" : (area > 0.06 ? "前" : "少し離れたところ");
+      const place = pos === "正面"
+        ? (dist === "前" ? "正面" : "正面の" + dist)
+        : pos + "の" + dist;
+      const count = items.length > 1 ? items.length + "つ" : "";
+      lines.push(place + "に、" + name + (count ? "が" + count : "が") + "あります");
+    }
+    parts.push(lines.slice(0, 5).join("。") + "。");
+    if (lines.length > 5) parts.push("ほかに" + (lines.length - 5) + "種類のものも見えています。");
+  }
+  if (colors && colors.length) {
+    parts.push("全体は、" + colors.slice(0,3).join("と") + "の色が目立ちます。");
+  }
+  return parts.join("");
+}
+
+// 色の名前（RGB → 日本語）
+function colorName(r, g, b) {
+  const max = Math.max(r,g,b), min = Math.min(r,g,b);
+  if (max < 45) return "黒";
+  if (min > 200) return "白";
+  if (max - min < 28) return max > 140 ? "灰色" : "黒っぽい灰色";
+  if (r === max && g > b && g > r * 0.72) return "黄色";
+  if (r === max && g > r * 0.55) return "オレンジ色";
+  if (r === max) return "赤";
+  if (g === max && b > g * 0.7) return "青緑";
+  if (g === max) return "緑";
+  if (b === max && r > b * 0.6) return "紫";
+  if (b === max) return "青";
+  return "茶色";
+}
+function analyzeFrame(ctx, w, h) {
+  let img;
+  try { img = ctx.getImageData(0, 0, w, h).data; } catch(e) { return { brightness: null, colors: [] }; }
+  let sum = 0, n = 0; const counts = {};
+  const step = Math.max(4, Math.floor((w*h) / 4000)) * 4;
+  for (let i = 0; i < img.length; i += step) {
+    const r = img[i], g = img[i+1], b = img[i+2];
+    sum += (r + g + b) / 3; n++;
+    const c = colorName(r,g,b); counts[c] = (counts[c]||0) + 1;
+  }
+  const colors = Object.entries(counts).sort((a,b)=>b[1]-a[1])
+    .filter(([,c]) => c / n > 0.16).map(([name]) => name);
+  return { brightness: n ? sum / n : null, colors };
+}
+
+// ---------- 状態 ----------
+const $ = id => document.getElementById(id);
+const video = $("video"), canvas = $("canvas"), ctx = canvas.getContext("2d", { willReadFrequently: true });
+let model = null, modelReady = false, busy = false;
+let lastText = "", lastSignature = "", autoTimer = null, recog = null, greeted = false;
+
+function setStatus(t) { $("status").textContent = t; }
+function showResult(t) { $("resultText").textContent = t; }
+function vibrate(pattern) { if (navigator.vibrate) { try { navigator.vibrate(pattern); } catch(e){} } }
+
+function speak(text) {
+  lastText = text;
+  showResult(text);
+  if (!("speechSynthesis" in window)) return;
+  speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(text);
+  u.lang = "ja-JP"; u.rate = 1.0; u.pitch = 1.0;
+  const voices = speechSynthesis.getVoices();
+  const ja = voices.find(v => v.lang && v.lang.toLowerCase().startsWith("ja"));
+  if (ja) u.voice = ja;
+  speechSynthesis.speak(u);
+}
+if ("speechSynthesis" in window) speechSynthesis.getVoices();
+
+// ---------- カメラ ----------
+async function startCamera() {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: "environment" } }, audio: false
+    });
+    video.srcObject = stream;
+    await video.play().catch(()=>{});
+    setStatus("カメラが動いています");
+    return true;
+  } catch(e) {
+    setStatus("カメラを使えませんでした");
+    speak("カメラを使えませんでした。ブラウザの許可で、カメラを「許可」にしてから、開き直してください。");
+    return false;
+  }
+}
+
+// ---------- AIモデルの読み込み ----------
+async function loadModel() {
+  setStatus("AIを読み込んでいます…（初めては少し時間がかかります）");
+  try {
+    model = await cocoSsd.load({ base: "mobilenet_v2" });
+    modelReady = true;
+    setStatus("準備ができました");
+    if (greeted) speak("準備ができました。「まわりを説明する」ボタンを押してください。");
+  } catch(e) {
+    modelReady = false;
+    setStatus("AIの読み込みに失敗しました");
+    speak("AIの読み込みに失敗しました。ネットにつないで、開き直してください。まわりの明るさと色だけなら、説明できます。");
+  }
+}
+
+// ---------- 説明する ----------
+async function describe(auto) {
+  if (busy) return;
+  if (!video.videoWidth) { speak("カメラの準備がまだです。少し待ってから、もう一度押してください。"); return; }
+  busy = true; vibrate(60); setStatus("見ています…");
+  if (!auto) speak("見ています。少しお待ちください。");
+  canvas.width = video.videoWidth; canvas.height = video.videoHeight;
+  ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+  const frame = analyzeFrame(ctx, canvas.width, canvas.height);
+  let preds = [];
+  if (modelReady && model) {
+    try { preds = await model.detect(video); } catch(e) { preds = []; }
+  }
+  const text = buildDescription(preds, canvas.width, canvas.height, frame.brightness, frame.colors);
+  const sig = preds.map(p => p.class).sort().join(",");
+  busy = false; setStatus("準備ができました"); vibrate([80,60,80]);
+  if (auto && sig === lastSignature) return; // 自動のとき、同じ内容は繰り返さない
+  lastSignature = sig;
+  speak(text);
+}
+
+// ---------- 文字を読む（OCR） ----------
+let ocrWorker = null;
+async function readText() {
+  if (busy) return;
+  if (!video.videoWidth) { speak("カメラの準備がまだです。少し待ってから、もう一度押してください。"); return; }
+  busy = true; vibrate(60); setStatus("文字を読んでいます…");
+  speak("文字を読んでいます。カメラを動かさず、少しお待ちください。");
+  canvas.width = video.videoWidth; canvas.height = video.videoHeight;
+  ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+  try {
+    if (!ocrWorker) {
+      ocrWorker = await Tesseract.createWorker(["jpn", "eng"]);
+    }
+    const res = await ocrWorker.recognize(canvas);
+    let text = (res.data.text || "").replace(/\s+/g, " ").trim();
+    busy = false; setStatus("準備ができました"); vibrate([80,60,80]);
+    if (!text || text.length < 2) {
+      speak("文字は読み取れませんでした。看板や紙に近づけて、明るいところで、もう一度試してください。");
+    } else {
+      if (text.length > 300) text = text.slice(0, 300) + "。以下は省略します。";
+      speak("文字を読みます。" + text);
+    }
+  } catch(e) {
+    busy = false; setStatus("準備ができました");
+    speak("文字の読み取りに失敗しました。ネットにつないでいるか確かめて、もう一度試してください。");
+  }
+}
+
+// ---------- 声で操作 ----------
+function toggleVoice() {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) { speak("このブラウザでは、声で操作は使えません。ボタンで操作してください。"); return; }
+  if (recog) { recog.stop(); recog = null; $("voiceBtn").textContent = "声で操作：切"; $("voiceBtn").classList.remove("on"); $("voiceBtn").setAttribute("aria-pressed","false"); speak("声で操作を、切りました。"); return; }
+  recog = new SR(); recog.lang = "ja-JP"; recog.continuous = true; recog.interimResults = false;
+  recog.onresult = ev => {
+    const said = ev.results[ev.results.length-1][0].transcript;
+    if (/文字|読んで|よんで/.test(said)) readText();
+    else if (/もう一度|くり返し|繰り返し/.test(said)) { if (lastText) speak(lastText); }
+    else if (/止め|とめ|ストップ/.test(said)) speechSynthesis.cancel();
+    else if (/説明|まわり|周り|何|なに/.test(said)) describe(false);
+  };
+  recog.onend = () => { if (recog) { try { recog.start(); } catch(e){} } };
+  recog.onerror = () => {};
+  try { recog.start(); } catch(e){}
+  $("voiceBtn").textContent = "声で操作：入"; $("voiceBtn").classList.add("on"); $("voiceBtn").setAttribute("aria-pressed","true");
+  speak("声で操作を、入れました。「説明して」「文字を読んで」と話しかけてください。");
+}
+
+// ---------- ボタン ----------
+$("describeBtn").addEventListener("click", ev => { ev.stopPropagation(); greet(); describe(false); });
+$("ocrBtn").addEventListener("click", ev => { ev.stopPropagation(); greet(); readText(); });
+$("repeatBtn").addEventListener("click", ev => { ev.stopPropagation(); if (lastText) speak(lastText); else speak("まだ説明していません。"); });
+$("stopBtn").addEventListener("click", ev => { ev.stopPropagation(); if ("speechSynthesis" in window) speechSynthesis.cancel(); setStatus("声を止めました"); });
+$("voiceBtn").addEventListener("click", ev => { ev.stopPropagation(); toggleVoice(); });
+$("autoBtn").addEventListener("click", ev => {
+  ev.stopPropagation();
+  if (autoTimer) {
+    clearInterval(autoTimer); autoTimer = null;
+    $("autoBtn").textContent = "自動で説明：切"; $("autoBtn").classList.remove("on"); $("autoBtn").setAttribute("aria-pressed","false");
+    speak("自動で説明を、切りました。");
+  } else {
+    lastSignature = "";
+    autoTimer = setInterval(() => describe(true), 10000);
+    $("autoBtn").textContent = "自動で説明：入"; $("autoBtn").classList.add("on"); $("autoBtn").setAttribute("aria-pressed","true");
+    speak("自動で説明を、入れました。10秒ごとに、まわりが変わったときだけ説明します。");
+    describe(true);
+  }
+});
+
+// 画面のどこかを押しても説明する（ボタン以外）
+document.body.addEventListener("click", ev => {
+  if (ev.target.closest("button")) return;
+  greet(); describe(false);
+});
+
+function greet() {
+  if (greeted) return; greeted = true;
+  // 初回のあいさつは、利用者の操作の直後でないと音が出ないブラウザがあるため、ここで出す
+  if (!modelReady) setStatus("AIを読み込んでいます…");
+}
+
+// キーボード（パソコン確認用）
+document.addEventListener("keydown", ev => {
+  if (ev.code === "Space" || ev.code === "Enter") { ev.preventDefault(); describe(false); }
+});
+
+// ---------- 開始 ----------
+startCamera();
+loadModel();
+</script>
+</body>
+</html>
