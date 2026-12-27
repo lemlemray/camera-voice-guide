@@ -80,6 +80,9 @@
     <button id="whereBtn" type="button">ここはどこ</button>
     <button id="shareLocBtn" type="button">場所を共有する</button>
   </div>
+  <div class="row">
+    <button id="nearbyBtn" type="button">近くにある施設を教えて</button>
+  </div>
   <div class="row" id="shareLinks" style="display:none">
     <button id="lineShareBtn" type="button">LINEで送る</button>
     <button id="mailShareBtn" type="button">メールで送る</button>
@@ -231,6 +234,90 @@ function mapsUrl(lat, lon) {
   return "https://www.google.com/maps?q=" + lat.toFixed(6) + "," + lon.toFixed(6);
 }
 
+// ---------- 地図から近くの施設（テスト可能な純粋関数） ----------
+function haversineMeters(lat1, lon1, lat2, lon2) {
+  const R = 6371000, rad = Math.PI / 180;
+  const dLat = (lat2 - lat1) * rad, dLon = (lon2 - lon1) * rad;
+  const a = Math.sin(dLat/2) * Math.sin(dLat/2) +
+    Math.cos(lat1 * rad) * Math.cos(lat2 * rad) * Math.sin(dLon/2) * Math.sin(dLon/2);
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+function bearingDeg(lat1, lon1, lat2, lon2) {
+  const rad = Math.PI / 180;
+  const y = Math.sin((lon2 - lon1) * rad) * Math.cos(lat2 * rad);
+  const x = Math.cos(lat1 * rad) * Math.sin(lat2 * rad) -
+    Math.sin(lat1 * rad) * Math.cos(lat2 * rad) * Math.cos((lon2 - lon1) * rad);
+  return (Math.atan2(y, x) / rad + 360) % 360;
+}
+const CARDINALS = ["北","北東","東","南東","南","南西","西","北西"];
+const RELATIVES = ["前","右前","右","右後ろ","後ろ","左後ろ","左","左前"];
+function directionLabel(bearing, heading) {
+  if (typeof heading === "number" && isFinite(heading)) {
+    const rel = ((bearing - heading) % 360 + 360) % 360;
+    return RELATIVES[Math.round(rel / 45) % 8] + "の方";
+  }
+  return CARDINALS[Math.round(bearing / 45) % 8] + "の方";
+}
+function formatDistance(m) {
+  if (m < 100) return "およそ" + Math.max(10, Math.round(m / 10) * 10) + "メートル";
+  return "およそ" + Math.round(m / 50) * 50 + "メートル";
+}
+function placeTypeLabel(tags) {
+  if (!tags) return "施設";
+  if (tags.railway === "station" || tags.railway === "stop" || tags.railway === "tram_stop" || tags.public_transport === "station") return "駅";
+  if (tags.railway === "crossing") return "踏切";
+  if (tags.highway === "crossing") return "横断歩道";
+  if (tags.highway === "traffic_signals") return "信号";
+  if (tags.highway === "bus_stop") return "バス停";
+  const shopMap = { convenience: "コンビニ", supermarket: "スーパー", pharmacy: "薬局",
+    bakery: "パン屋", clothes: "衣料品店", books: "本屋", drugstore: "ドラッグストア" };
+  if (tags.shop && shopMap[tags.shop]) return shopMap[tags.shop];
+  if (tags.shop) return "お店";
+  const amMap = { pharmacy: "薬局", hospital: "病院", clinic: "診療所", bank: "銀行",
+    post_office: "郵便局", police: "交番", library: "図書館", school: "学校",
+    cafe: "カフェ", restaurant: "レストラン", fast_food: "ファストフード店",
+    toilets: "トイレ", fuel: "ガソリンスタンド" };
+  if (tags.amenity && amMap[tags.amenity]) {
+    if (tags.amenity === "police" && tags.name && tags.name.indexOf("交番") === -1) return "警察の施設";
+    return amMap[tags.amenity];
+  }
+  return "施設";
+}
+function placePhrase(place) {
+  if (!place.name) return place.type;
+  if (place.type === "駅") return place.name.endsWith("駅") ? place.name : place.name + "駅";
+  if (place.type === "バス停") return place.name.endsWith("バス停") ? place.name : place.name + "バス停";
+  return place.type + "の" + place.name;
+}
+function parseNearby(data, lat, lon) {
+  const out = [], seen = new Set();
+  for (const el of (data && data.elements) || []) {
+    const elat = el.lat != null ? el.lat : (el.center && el.center.lat);
+    const elon = el.lon != null ? el.lon : (el.center && el.center.lon);
+    if (elat == null || elon == null) continue;
+    const dist = haversineMeters(lat, lon, elat, elon);
+    if (dist > 450) continue;
+    const type = placeTypeLabel(el.tags || {});
+    let name = (el.tags && (el.tags["name:ja"] || el.tags.name)) || "";
+    if (type === "駅" && el.tags && el.tags.full_name) name = el.tags.full_name;
+    const key = name ? type + ":" + name : type; // 名前のない信号などは種類ごとに最寄り1つだけ
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ name, type, distance: dist, bearing: bearingDeg(lat, lon, elat, elon) });
+  }
+  out.sort((a, b) => a.distance - b.distance);
+  return out;
+}
+function buildNearbySpeech(places, heading, limit) {
+  const max = limit || 4;
+  if (!places || !places.length) {
+    return "地図では、近くに目立つ施設やバス停などは、見つかりませんでした。";
+  }
+  const items = places.slice(0, max).map(p =>
+    directionLabel(p.bearing, heading) + formatDistance(p.distance) + "先に、" + placePhrase(p) + "があります");
+  return "地図で見ると、近くには、" + items.join("。また、") + "。";
+}
+
 // ---------- 状態 ----------
 const $ = id => document.getElementById(id);
 const video = $("video"), canvas = $("canvas"), ctx = canvas.getContext("2d", { willReadFrequently: true });
@@ -300,7 +387,11 @@ async function describe(auto) {
   if (modelReady && model) {
     try { preds = await model.detect(video); } catch(e) { preds = []; }
   }
-  const text = buildDescription(preds, canvas.width, canvas.height, frame.brightness, frame.colors);
+  let text = buildDescription(preds, canvas.width, canvas.height, frame.brightness, frame.colors);
+  // 場所が分かっていれば、地図の情報で説明を補う（10分以内の位置だけ使う）
+  if (lastLocation && lastLocation.places && (Date.now() - lastLocation.time) < 10 * 60 * 1000) {
+    text += buildNearbySpeech(lastLocation.places, lastHeading, 2);
+  }
   const sig = preds.map(p => p.class).sort().join(",");
   busy = false; setStatus("準備ができました"); vibrate([80,60,80]);
   if (auto && sig === lastSignature) return; // 自動のとき、同じ内容は繰り返さない
@@ -346,9 +437,50 @@ async function fetchAddress(lat, lon) {
   return await res.json();
 }
 
-function getLocation(onDone) {
+let lastHeading = null;
+window.addEventListener("deviceorientationabsolute", ev => {
+  if (ev.alpha != null) lastHeading = (360 - ev.alpha) % 360;
+}, true);
+window.addEventListener("deviceorientation", ev => {
+  if (typeof ev.webkitCompassHeading === "number") lastHeading = ev.webkitCompassHeading;
+  else if (ev.absolute && ev.alpha != null) lastHeading = (360 - ev.alpha) % 360;
+}, true);
+
+async function fetchNearby(lat, lon) {
+  const q = '[out:json][timeout:15];(' +
+    'node(around:400,' + lat + ',' + lon + ')["amenity"~"^(cafe|restaurant|pharmacy|hospital|clinic|bank|post_office|police|library|school|toilets|fast_food)$"];' +
+    'node(around:400,' + lat + ',' + lon + ')["shop"];' +
+    'node(around:400,' + lat + ',' + lon + ')["railway"~"^(station|stop|tram_stop|crossing)$"];' +
+    'node(around:400,' + lat + ',' + lon + ')["highway"~"^(bus_stop|traffic_signals|crossing)$"];' +
+    'node(around:400,' + lat + ',' + lon + ')["public_transport"="station"];' +
+    'way(around:400,' + lat + ',' + lon + ')["railway"="station"];' +
+    'way(around:400,' + lat + ',' + lon + ')["amenity"~"^(pharmacy|hospital|clinic|bank|post_office|library|school)$"];' +
+    'way(around:400,' + lat + ',' + lon + ')["shop"~"^(convenience|supermarket)$"];' +
+    ');out center 30;';
+  const ctl = ("AbortController" in window) ? new AbortController() : null;
+  const timer = ctl ? setTimeout(() => ctl.abort(), 15000) : null;
+  try {
+    const res = await fetch("https://overpass-api.de/api/interpreter", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: "data=" + encodeURIComponent(q),
+      signal: ctl ? ctl.signal : undefined
+    });
+    if (!res.ok) return [];
+    return parseNearby(await res.json(), lat, lon);
+  } catch(e) { return []; }
+  finally { if (timer) clearTimeout(timer); }
+}
+
+async function getLocation(onDone) {
   if (locBusy) return;
   if (!("geolocation" in navigator)) { speak("この端末では、位置情報が使えません。"); return; }
+  // iPhoneでは、方角を取る許可がボタン操作の直後でないと求められない
+  try {
+    if (typeof DeviceOrientationEvent !== "undefined" && typeof DeviceOrientationEvent.requestPermission === "function") {
+      await DeviceOrientationEvent.requestPermission().catch(() => {});
+    }
+  } catch(e) {}
   locBusy = true; vibrate(60); setStatus("場所を調べています…");
   speak("場所を調べています。少しお待ちください。");
   navigator.geolocation.getCurrentPosition(async pos => {
@@ -359,12 +491,16 @@ function getLocation(onDone) {
       addr = data.address || null; display = data.display_name || "";
     } catch(e) { /* 住所が取れなくても、座標と地図リンクで共有はできる */ }
     const speechText = buildLocationSpeech(addr, display, acc);
+    setStatus("近くの施設も調べています…");
+    const places = await fetchNearby(lat, lon);
+    const nearbyText = buildNearbySpeech(places, lastHeading, 4);
     const url = mapsUrl(lat, lon);
     lastLocation = { lat, lon, accuracy: acc, addressText: speechText, mapsUrl: url,
-      shareText: "私の今いる場所：" + speechText.replace("今いる場所は、", "") + "\n地図：" + url };
+      places, nearbyText, time: Date.now(),
+      shareText: "私の今いる場所：" + speechText.replace("今いる場所は、", "") + "\n近く：" + nearbyText + "\n地図：" + url };
     locBusy = false; setStatus("場所が分かりました"); vibrate([80,60,80]);
     $("shareLinks").style.display = "flex";
-    speak(speechText + "下に、LINEとメールで送るボタンが出ました。「場所を共有する」を押すと、送る相手を選べます。");
+    speak(speechText + nearbyText + "「場所を共有する」を押すと、この場所を家族や友達に送れます。");
     if (onDone) onDone(lastLocation);
   }, err => {
     locBusy = false; setStatus("場所が分かりませんでした");
@@ -402,6 +538,7 @@ function toggleVoice() {
   recog.onresult = ev => {
     const said = ev.results[ev.results.length-1][0].transcript;
     if (/場所を共有|共有して|場所を送|助けて/.test(said)) shareLocation();
+    else if (/近く|施設|駅|コンビニ|バス停/.test(said)) { if (lastLocation && lastLocation.places) speak(lastLocation.addressText + lastLocation.nearbyText); else getLocation(null); }
     else if (/ここはどこ|現在地|場所は|どこにいる/.test(said)) getLocation(null);
     else if (/文字|読んで|よんで/.test(said)) readText();
     else if (/もう一度|くり返し|繰り返し/.test(said)) { if (lastText) speak(lastText); }
@@ -423,6 +560,14 @@ $("stopBtn").addEventListener("click", ev => { ev.stopPropagation(); if ("speech
 $("voiceBtn").addEventListener("click", ev => { ev.stopPropagation(); toggleVoice(); });
 $("whereBtn").addEventListener("click", ev => { ev.stopPropagation(); greet(); getLocation(null); });
 $("shareLocBtn").addEventListener("click", ev => { ev.stopPropagation(); greet(); shareLocation(); });
+$("nearbyBtn").addEventListener("click", ev => {
+  ev.stopPropagation(); greet();
+  if (lastLocation && lastLocation.places) {
+    speak(lastLocation.addressText + lastLocation.nearbyText);
+  } else {
+    getLocation(null);
+  }
+});
 $("lineShareBtn").addEventListener("click", ev => {
   ev.stopPropagation();
   if (!lastLocation) { speak("まず「ここはどこ」を押して、場所を調べてください。"); return; }
