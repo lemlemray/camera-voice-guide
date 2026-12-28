@@ -57,7 +57,7 @@
 <body>
 <header>
   <h1>カメラが話す</h1>
-  <p>目の前のものを、AIが音声で説明します。<br>下の大きなボタンを押すだけです。「ここはどこ」で今いる場所も分かります。</p>
+  <p>目の前のものを、AIが音声で説明します。<br>下の大きなボタンを押すだけです。「ここはどこ」で場所、「天気を教えて」で空模様、「家電のボタンを調べる」でボタンの並びも分かります。</p>
 </header>
 
 <div id="cameraWrap">
@@ -82,6 +82,14 @@
   </div>
   <div class="row">
     <button id="nearbyBtn" type="button">近くにある施設を教えて</button>
+    <button id="weatherBtn" type="button">天気を教えて</button>
+  </div>
+  <div class="row">
+    <button id="detailBtn" type="button">細かく調べる</button>
+    <button id="smallBtn" type="button">スイッチ・小物を探す</button>
+  </div>
+  <div class="row">
+    <button id="buttonsBtn" type="button">家電のボタンを調べる</button>
   </div>
   <div class="row" id="shareLinks" style="display:none">
     <button id="lineShareBtn" type="button">LINEで送る</button>
@@ -99,7 +107,8 @@
   写真や映像は、外部のサーバーに送りません。AIの認識は、この端末の中で行います。<br>
   初めて開くときだけ、AIの読み込みにネット接続と少し時間が必要です。<br>
   位置情報は、「ここはどこ」か「場所を共有する」を押したときだけ取得します。住所を調べるため、そのときだけ座標を地図サービス（OpenStreetMap）へ送ります。場所の共有は、あなたが送る相手を選んだときだけ行われ、自動では送りません。このページを閉じている間は、位置を追い続けることはできません。<br>
-  説明は目安です。道路を渡るときなどは、白杖や周りの方の助けと合わせて使ってください。
+  天気を調べるときは、そのときだけ座標を天気サービス（Open-Meteo）へ送ります。「スイッチ・小物を探す」は実験的な機能で、初めて使うときに大きなAIデータを読み込むため、時間がかかり、端末によっては使えないことがあります。<br>
+  説明は目安です。道路を渡るときなどは、白杖や周りの方の助けと合わせて使ってください。家電のボタンも、押す前に指で位置を確かめてください。
 </footer>
 
 <canvas id="canvas" class="sr" width="640" height="480"></canvas>
@@ -133,9 +142,12 @@ const JA = {
 
 // ---------- 説明文を作る（テスト可能な純粋関数） ----------
 // predictions: [{class, score, bbox:[x,y,w,h]}], frameW/frameH, brightness:0-255, colors:[名前,...]
-function buildDescription(predictions, frameW, frameH, brightness, colors) {
+// opts: {maxItems, allowTentative} / 見切れ（端に触れた物）は「見切れている」と方向の案内まで言う
+function buildDescription(predictions, frameW, frameH, brightness, colors, opts) {
+  const maxItems = (opts && opts.maxItems) || 5;
+  const minScore = (opts && opts.allowTentative === false) ? 0.5 : 0.32;
   const parts = [];
-  const usable = (predictions || []).filter(p => p.score >= 0.45);
+  const usable = (predictions || []).filter(p => p.score >= minScore);
   if (typeof brightness === "number") {
     if (brightness < 35) parts.push("あたりは暗いようです。");
     else if (brightness > 225) parts.push("あたりはとても明るいようです。");
@@ -154,23 +166,116 @@ function buildDescription(predictions, frameW, frameH, brightness, colors) {
     const lines = [];
     for (const [name, items] of groups) {
       const first = items[0];
-      const cx = (first.bbox[0] + first.bbox[2]/2) / frameW;
-      const area = (first.bbox[2]*first.bbox[3]) / (frameW*frameH);
+      const [bx, by, bw, bh] = first.bbox;
+      const cx = (bx + bw/2) / frameW;
+      const area = (bw*bh) / (frameW*frameH);
       const pos = cx < 0.36 ? "左の方" : (cx > 0.64 ? "右の方" : "正面");
       const dist = area > 0.22 ? "すぐ近く" : (area > 0.06 ? "前" : "少し離れたところ");
       const place = pos === "正面"
         ? (dist === "前" ? "正面" : "正面の" + dist)
         : pos + "の" + dist;
       const count = items.length > 1 ? items.length + "つ" : "";
-      lines.push(place + "に、" + name + (count ? "が" + count : "が") + "あります");
+      const tentative = first.score < 0.5;
+      // 見切れ判定：枠が画面の端に触れている
+      const cut = [];
+      if (bx <= frameW * 0.02) cut.push({ edge: "左の端", move: "左" });
+      if (bx + bw >= frameW * 0.98) cut.push({ edge: "右の端", move: "右" });
+      if (by <= frameH * 0.02) cut.push({ edge: "上の端", move: "上" });
+      if (by + bh >= frameH * 0.98) cut.push({ edge: "下の端", move: "下" });
+      const small = area < 0.015;
+      if (tentative) {
+        lines.push(place + "に、" + name + "のようなものが" + (small ? "小さく" : "") + "見えます。はっきりとは分かりませんが、" + name + "かもしれません");
+      } else if (cut.length) {
+        const moves = [...new Set(cut.map(c => c.move))].join("と");
+        lines.push(place + "に、" + name + (count ? "が" + count : "が") + "見えますが、" +
+          cut.map(c => c.edge).join("と") + "で見切れています。カメラを" + moves + "へ少し動かすと、全体が見えます");
+      } else {
+        lines.push(place + "に、" + (small ? "小さく" : "") + name + (count ? "が" + count : "が") + "あります");
+      }
     }
-    parts.push(lines.slice(0, 5).join("。") + "。");
-    if (lines.length > 5) parts.push("ほかに" + (lines.length - 5) + "種類のものも見えています。");
+    parts.push(lines.slice(0, maxItems).join("。") + "。");
+    if (lines.length > maxItems) parts.push("ほかに" + (lines.length - maxItems) + "種類のものも見えています。");
   }
   if (colors && colors.length) {
     parts.push("全体は、" + colors.slice(0,3).join("と") + "の色が目立ちます。");
   }
   return parts.join("");
+}
+
+// ---------- 空の見え方と天気（テスト可能な純粋関数） ----------
+// 画面の上の方を集計した値から、空らしいかを判定する。室内など空でなければ null
+function classifySky(s) {
+  if (!s || typeof s.brightness !== "number") return null;
+  if (s.std > 55) return null; // 上の方がごちゃごちゃしている＝空ではない
+  const blueDom = s.blue - s.red;
+  if (s.brightness > 185 && blueDom > 22) return "晴れた青空のように見えます";
+  if (s.brightness > 150 && blueDom > 10) return "青空が見えます";
+  if (s.brightness > 150) return "明るい灰色の空で、曇りのように見えます";
+  if (s.brightness > 80) return "灰色の空で、曇りか雨空のように見えます";
+  return "空は暗く見えます。夜か、厚い雲に覆われているのかもしれません";
+}
+function weatherCodeInfo(code) {
+  const table = {
+    0: ["晴れ", ""], 1: ["ほぼ晴れ", ""], 2: ["晴れ時々曇り", ""], 3: ["曇り", ""],
+    45: ["霧", "見通しが悪いので、足元と周りに気をつけてください。"],
+    48: ["霧", "見通しが悪いので、足元と周りに気をつけてください。"],
+    51: ["霧雨", "傘があると安心です。"], 53: ["霧雨", "傘があると安心です。"], 55: ["霧雨", "傘があると安心です。"],
+    56: ["着氷性の霧雨", "路面が凍っているかもしれません。足元に気をつけてください。"],
+    57: ["着氷性の霧雨", "路面が凍っているかもしれません。足元に気をつけてください。"],
+    61: ["弱い雨", "傘があると安心です。"], 63: ["雨", "傘を忘れずに。足元が滑りやすいので気をつけてください。"],
+    65: ["強い雨", "傘を忘れずに。足元が滑りやすいので気をつけてください。"],
+    66: ["着氷性の雨", "路面が凍っているかもしれません。足元に気をつけてください。"],
+    67: ["着氷性の雨", "路面が凍っているかもしれません。足元に気をつけてください。"],
+    71: ["雪", "足元が滑りやすいので気をつけてください。"], 73: ["雪", "足元が滑りやすいので気をつけてください。"],
+    75: ["強い雪", "足元が滑りやすいので気をつけてください。"], 77: ["雪", "足元が滑りやすいので気をつけてください。"],
+    80: ["にわか雨", "傘があると安心です。"], 81: ["にわか雨", "傘があると安心です。"], 82: ["激しいにわか雨", "傘を忘れずに。"],
+    85: ["にわか雪", "足元に気をつけてください。"], 86: ["にわか雪", "足元に気をつけてください。"],
+    95: ["雷雨", "雷が近づいたら、建物の中に入ってください。"],
+    96: ["ひょうを伴う雷雨", "建物の中に入ってください。"], 99: ["ひょうを伴う雷雨", "建物の中に入ってください。"]
+  };
+  return table[code] || ["不明", ""];
+}
+function buildWeatherSpeech(current, skyText) {
+  if (!current) return "天気のデータが取れませんでした。";
+  const [label, advice] = weatherCodeInfo(current.weather_code);
+  let text = "天気のデータでは、今いる場所は「" + label + "」です。";
+  if (typeof current.temperature_2m === "number") text += "気温は" + Math.round(current.temperature_2m) + "度。";
+  if (typeof current.cloud_cover === "number") text += "雲の量は" + current.cloud_cover + "パーセント。";
+  if (typeof current.precipitation === "number" && current.precipitation > 0) text += "雨や雪の量は1時間に" + current.precipitation + "ミリ。";
+  if (current.is_day === 0) text += "今は夜です。";
+  if (advice) text += advice;
+  if (skyText) text += "カメラで見た空は、" + skyText + "。";
+  return text;
+}
+
+// ---------- 画面を切り分けて探す（テスト可能な純粋関数） ----------
+function makeTiles(W, H) {
+  const tw = Math.round(W * 0.62), th = Math.round(H * 0.62);
+  const tiles = [{ x: 0, y: 0, w: W, h: H }];
+  for (const [x, y] of [[0,0],[W-tw,0],[0,H-th],[W-tw,H-th],[Math.round((W-tw)/2), Math.round((H-th)/2)]]) {
+    tiles.push({ x, y, w: tw, h: th });
+  }
+  return tiles;
+}
+function mapTilePrediction(pred, tile, scale) {
+  return { class: pred.class, score: pred.score, bbox: [
+    tile.x + pred.bbox[0] / scale, tile.y + pred.bbox[1] / scale,
+    pred.bbox[2] / scale, pred.bbox[3] / scale ] };
+}
+function iouBox(a, b) {
+  const x1 = Math.max(a[0], b[0]), y1 = Math.max(a[1], b[1]);
+  const x2 = Math.min(a[0]+a[2], b[0]+b[2]), y2 = Math.min(a[1]+a[3], b[1]+b[3]);
+  const inter = Math.max(0, x2-x1) * Math.max(0, y2-y1);
+  const union = a[2]*a[3] + b[2]*b[3] - inter;
+  return union > 0 ? inter / union : 0;
+}
+function mergeDetections(list) {
+  const sorted = (list || []).slice().sort((a,b) => b.score - a.score);
+  const kept = [];
+  for (const p of sorted) {
+    if (!kept.some(k => k.class === p.class && iouBox(k.bbox, p.bbox) > 0.45)) kept.push(p);
+  }
+  return kept;
 }
 
 // 色の名前（RGB → 日本語）
@@ -201,6 +306,77 @@ function analyzeFrame(ctx, w, h) {
   const colors = Object.entries(counts).sort((a,b)=>b[1]-a[1])
     .filter(([,c]) => c / n > 0.16).map(([name]) => name);
   return { brightness: n ? sum / n : null, colors };
+}
+
+// 画面の上の3割を集計して、空の判定材料を返す
+function analyzeSky(targetCtx, w, h) {
+  let img;
+  const sh = Math.max(10, Math.floor(h * 0.3));
+  try { img = targetCtx.getImageData(0, 0, w, sh).data; } catch(e) { return null; }
+  let rS = 0, gS = 0, bS = 0, brS = 0, n = 0;
+  const vals = [];
+  const step = Math.max(4, Math.floor((w * sh) / 3000)) * 4;
+  for (let i = 0; i < img.length; i += step) {
+    const r = img[i], g = img[i+1], b = img[i+2], br = (r+g+b)/3;
+    rS += r; gS += g; bS += b; brS += br; vals.push(br); n++;
+  }
+  if (!n) return null;
+  const mean = brS / n;
+  let varSum = 0; for (const v of vals) varSum += (v - mean) * (v - mean);
+  return { brightness: mean, std: Math.sqrt(varSum / n), red: rS / n, green: gS / n, blue: bS / n };
+}
+
+// ---------- 家電のボタンの並びを説明する（テスト可能な純粋関数） ----------
+function gridLabel(cxRatio, cyRatio) {
+  const col = cxRatio < 0.36 ? "左" : (cxRatio > 0.64 ? "右" : "まん中");
+  const row = cyRatio < 0.36 ? "上" : (cyRatio > 0.64 ? "下" : "まん中");
+  if (col === "まん中" && row === "まん中") return "まん中";
+  if (col === "まん中") return row + "のまん中";
+  if (row === "まん中") return col + "のまん中";
+  return row + "の" + col; // 例：下の右
+}
+const KEY_BUTTON_WORDS = ["電源","スタート","一時停止","取消","取り消し","あたため","解凍","レンジ","オーブン","グリル","トースト","予約","水位","コース","洗い","すすぎ","脱水","乾燥","標準","おいそぎ","タイマー","温度","時間","分","秒","強","弱","自動","手動","開","閉","ロック","チャイルドロック"];
+// words: [{text, confidence, bbox:{x0,y0,x1,y1}}]
+function buildButtonLayoutSpeech(words, frameW, frameH) {
+  const usable = (words || []).filter(w =>
+    w.text && w.text.trim().length >= 1 && (w.confidence == null || w.confidence >= 35) &&
+    !/^[\s\|\/\\_=\-+*•·.。,、:：;；'"]+$/.test(w.text.trim()));
+  if (!usable.length) return "";
+  const items = usable.map(w => ({
+    text: w.text.trim(),
+    cx: (w.bbox.x0 + w.bbox.x1) / 2, cy: (w.bbox.y0 + w.bbox.y1) / 2,
+    h: Math.max(8, w.bbox.y1 - w.bbox.y0)
+  })).sort((a,b) => a.cy - b.cy);
+  // 行にまとめる（中心の縦位置が近いものを同じ段にする）
+  const rows = [];
+  for (const it of items) {
+    const row = rows.find(r => Math.abs(r.cy - it.cy) <= Math.max(it.h, r.h) * 0.9);
+    if (row) { row.items.push(it); row.cy = row.items.reduce((s,x)=>s+x.cy,0)/row.items.length; row.h = Math.max(row.h, it.h); }
+    else rows.push({ cy: it.cy, h: it.h, items: [it] });
+  }
+  rows.sort((a,b) => a.cy - b.cy);
+  for (const r of rows) r.items.sort((a,b) => a.cx - b.cx);
+  const parts = [];
+  const rowNames = ["いちばん上の段","上から2段目","上から3段目","上から4段目","上から5段目","上から6段目"];
+  rows.slice(0, 6).forEach((r, i) => {
+    parts.push((rowNames[i] || ("上から" + (i+1) + "段目")) + "は、左から、" + r.items.map(x => x.text).join("、") + "の順に並んでいます");
+  });
+  // 大事なボタンの場所をピンポイントで（大事な順に並べ替える）
+  const keys = [];
+  for (const it of items) {
+    const hit = KEY_BUTTON_WORDS.find(k => it.text.includes(k));
+    if (hit && !keys.some(k => k.word === hit)) {
+      keys.push({ word: hit, where: gridLabel(it.cx / frameW, it.cy / frameH),
+                  pri: KEY_BUTTON_WORDS.indexOf(hit) });
+    }
+  }
+  keys.sort((a, b) => a.pri - b.pri);
+  let text = parts.join("。") + "。";
+  if (keys.length) {
+    text += "大事なボタンの場所は、" + keys.slice(0, 5).map(k => k.word + "が" + k.where).join("、") + "です。";
+  }
+  text += "読み取りは目安です。押す前に、指でボタンの位置を確かめてください。";
+  return text;
 }
 
 // ---------- 場所の説明文を作る（テスト可能な純粋関数） ----------
@@ -387,7 +563,11 @@ async function describe(auto) {
   if (modelReady && model) {
     try { preds = await model.detect(video); } catch(e) { preds = []; }
   }
-  let text = buildDescription(preds, canvas.width, canvas.height, frame.brightness, frame.colors);
+  let text = buildDescription(preds, canvas.width, canvas.height, frame.brightness, frame.colors,
+    { allowTentative: !auto });
+  // 外の景色なら、空の見え方から天気の様子も添える
+  const skyText = classifySky(analyzeSky(ctx, canvas.width, canvas.height));
+  if (skyText) text += "空は、" + skyText + "。";
   // 場所が分かっていれば、地図の情報で説明を補う（10分以内の位置だけ使う）
   if (lastLocation && lastLocation.places && (Date.now() - lastLocation.time) < 10 * 60 * 1000) {
     text += buildNearbySpeech(lastLocation.places, lastHeading, 2);
@@ -397,6 +577,226 @@ async function describe(auto) {
   if (auto && sig === lastSignature) return; // 自動のとき、同じ内容は繰り返さない
   lastSignature = sig;
   speak(text);
+}
+
+// ---------- 細かく調べる（画面を切り分けて拡大検出） ----------
+const tileCanvas = document.createElement("canvas");
+const tileCtx = tileCanvas.getContext("2d", { willReadFrequently: true });
+async function runDetailedScan() {
+  canvas.width = video.videoWidth; canvas.height = video.videoHeight;
+  ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+  const all = [];
+  if (modelReady && model) {
+    try { (await model.detect(video)).forEach(p => all.push(p)); } catch(e) {}
+    const tiles = makeTiles(canvas.width, canvas.height);
+    for (let i = 1; i < tiles.length; i++) {
+      const t = tiles[i];
+      const scale = 640 / t.w;
+      tileCanvas.width = 640; tileCanvas.height = Math.round(t.h * scale);
+      tileCtx.drawImage(canvas, t.x, t.y, t.w, t.h, 0, 0, tileCanvas.width, tileCanvas.height);
+      setStatus("細かく調べています…（" + i + "／" + (tiles.length - 1) + "）");
+      try {
+        const preds = await model.detect(tileCanvas);
+        preds.forEach(p => all.push(mapTilePrediction(p, t, scale)));
+      } catch(e) {}
+    }
+  }
+  return { preds: mergeDetections(all), frame: analyzeFrame(ctx, canvas.width, canvas.height),
+           sky: classifySky(analyzeSky(ctx, canvas.width, canvas.height)) };
+}
+async function describeDetailed() {
+  if (busy) return;
+  if (!video.videoWidth) { speak("カメラの準備がまだです。少し待ってから、もう一度押してください。"); return; }
+  if (!modelReady) { speak("AIの準備がまだです。少し待ってから、もう一度押してください。"); return; }
+  busy = true; vibrate(60); setStatus("細かく調べています…");
+  speak("細かく調べています。カメラを動かさず、少しお待ちください。");
+  const { preds, frame, sky } = await runDetailedScan();
+  let text = buildDescription(preds.filter(p => p.score >= 0.3), canvas.width, canvas.height,
+    frame.brightness, frame.colors, { maxItems: 7 });
+  if (sky) text += "空は、" + sky + "。";
+  busy = false; setStatus("準備ができました"); vibrate([80,60,80]);
+  speak(text);
+}
+
+// ---------- スイッチなどの小物を探す（名前で探せるAI・実験的機能） ----------
+const SMALL_QUERIES = [
+  { q: "a light switch on a wall", ja: "照明のスイッチ" },
+  { q: "a ceiling light", ja: "シーリングライト（天井の照明）" },
+  { q: "a power outlet on a wall", ja: "コンセント" },
+  { q: "a remote control", ja: "リモコン" },
+  { q: "a door handle", ja: "ドアの取っ手" },
+  { q: "a round dial knob", ja: "ダイヤルのつまみ" },
+  { q: "a control panel with buttons", ja: "ボタンが並んだ操作パネル" },
+  { q: "eyeglasses", ja: "眼鏡" },
+  { q: "a key", ja: "鍵" },
+  { q: "a wallet", ja: "財布" },
+  { q: "a smartphone", ja: "スマートフォン" },
+  { q: "a wristwatch", ja: "腕時計" }
+];
+let owlDetector = null, owlFailed = false;
+async function loadOwlVit() {
+  if (owlDetector) return owlDetector;
+  if (owlFailed) return null;
+  try {
+    const mod = await import("https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.3.1/dist/transformers.min.js");
+    const pipelineFn = mod.pipeline || (window.Transformers && window.Transformers.pipeline);
+    if (!pipelineFn) throw new Error("pipeline not found");
+    if (mod.env) { mod.env.allowLocalModels = false; }
+    owlDetector = await pipelineFn("zero-shot-object-detection", "Xenova/owlvit-base-patch32");
+    return owlDetector;
+  } catch(e) { owlFailed = true; return null; }
+}
+function owlToPreds(results) {
+  const preds = [];
+  for (const r of results || []) {
+    const qi = SMALL_QUERIES.findIndex(x => x.q === r.label);
+    if (qi < 0 || !r.box) continue;
+    preds.push({ class: SMALL_QUERIES[qi].ja, score: r.score,
+      bbox: [r.box.xmin, r.box.ymin, r.box.xmax - r.box.xmin, r.box.ymax - r.box.ymin], owl: true });
+  }
+  return preds;
+}
+async function findSmallThings() {
+  if (busy) return;
+  if (!video.videoWidth) { speak("カメラの準備がまだです。少し待ってから、もう一度押してください。"); return; }
+  busy = true; vibrate(60); setStatus("小物を探しています…");
+  speak("スイッチなどの小物を探します。まず、いつものAIで細かく調べます。");
+  const { preds } = await runDetailedScan();
+  const cocoText = buildDescription(preds.filter(p => p.score >= 0.3), canvas.width, canvas.height, null, [], { maxItems: 4 });
+  setStatus("名前で探せるAIを読み込んでいます…（初めては時間がかかります）");
+  const det = await loadOwlVit();
+  busy = false; setStatus("準備ができました"); vibrate([80,60,80]);
+  if (!det) {
+    speak(cocoText + "名前で探せるAIは、この端末では読み込めませんでした。小さい物は、近づいて映すと見つかりやすくなります。");
+    return;
+  }
+  busy = true; setStatus("小物を探しています…");
+  try {
+    canvas.width = video.videoWidth; canvas.height = video.videoHeight;
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    const results = await det(canvas, SMALL_QUERIES.map(x => x.q), { threshold: 0.12 });
+    const found = owlToPreds(results).filter(p => p.score >= 0.12);
+    busy = false; setStatus("準備ができました"); vibrate([80,60,80]);
+    if (!found.length) {
+      speak(cocoText + "スイッチなどの小物は、はっきりとは見つかりませんでした。壁や物の近くに、ゆっくり近づけて、もう一度試してください。");
+    } else {
+      // 名前で探すAIの確信度は低めに出るので、「かもしれません」の言い方で伝える
+      const text = buildDescription(found.map(p => ({ ...p, score: 0.4 })), canvas.width, canvas.height, null, [], { maxItems: 5 });
+      speak("小物探しの結果です。" + text + "いつものAIでは、" + cocoText);
+    }
+  } catch(e) {
+    busy = false; setStatus("準備ができました");
+    speak(cocoText + "小物探しの途中で失敗しました。もう一度試してください。");
+  }
+}
+
+// ---------- 家電のボタンを調べる ----------
+function flattenWords(data) {
+  if (!data) return [];
+  if (Array.isArray(data.words) && data.words.length) return data.words;
+  const out = [];
+  const walk = node => {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node.words)) node.words.forEach(w => out.push(w));
+    for (const key of ["paragraphs", "lines", "blocks"]) {
+      if (Array.isArray(node[key])) node[key].forEach(walk);
+    }
+  };
+  walk(data);
+  return out;
+}
+async function describeButtons() {
+  if (busy) return;
+  if (!video.videoWidth) { speak("カメラの準備がまだです。少し待ってから、もう一度押してください。"); return; }
+  busy = true; vibrate(60); setStatus("ボタンを調べています…");
+  speak("ボタンを調べています。操作パネルを画面いっぱいに、まっすぐ映してください。少しお待ちください。");
+  // パネルを大きく写すため、中央を切り取って2倍に拡大してから読む
+  const vw = video.videoWidth, vh = video.videoHeight;
+  canvas.width = vw; canvas.height = vh;
+  ctx.drawImage(video, 0, 0, vw, vh);
+  const crop = document.createElement("canvas");
+  const cw = Math.round(vw * 0.92), ch = Math.round(vh * 0.92);
+  crop.width = cw * 2; crop.height = ch * 2;
+  const cropCtx = crop.getContext("2d");
+  cropCtx.drawImage(canvas, Math.round((vw-cw)/2), Math.round((vh-ch)/2), cw, ch, 0, 0, crop.width, crop.height);
+  try {
+    if (!ocrWorker) ocrWorker = await Tesseract.createWorker(["jpn", "eng"]);
+    let data = null;
+    try {
+      const res = await ocrWorker.recognize(crop, {}, { blocks: true });
+      data = res.data;
+    } catch(e) {
+      const res2 = await ocrWorker.recognize(crop);
+      data = res2.data;
+    }
+    const words = flattenWords(data).map(w => ({
+      text: w.text, confidence: w.confidence,
+      bbox: w.bbox ? { x0: w.bbox.x0/2 + (vw-cw)/2, y0: w.bbox.y0/2 + (vh-ch)/2,
+                       x1: w.bbox.x1/2 + (vw-cw)/2, y1: w.bbox.y1/2 + (vh-ch)/2 } : { x0:0, y0:0, x1:0, y1:0 }
+    }));
+    busy = false; setStatus("準備ができました"); vibrate([80,60,80]);
+    const layout = buildButtonLayoutSpeech(words, vw, vh);
+    if (layout) {
+      speak("ボタンの並びを読みます。" + layout);
+    } else {
+      const plain = (data && data.text ? data.text : "").replace(/\s+/g, " ").trim();
+      if (plain && plain.length >= 2) speak("ボタンの文字を読みます。" + plain.slice(0, 300) + "。並びまでは分かりませんでした。パネルにもっと近づくと、並びも読めます。");
+      else speak("ボタンの文字が読み取れませんでした。パネルに近づけて、画面いっぱいにまっすぐ映して、明るいところでもう一度試してください。");
+    }
+  } catch(e) {
+    busy = false; setStatus("準備ができました");
+    speak("ボタンの読み取りに失敗しました。ネットにつないでいるか確かめて、もう一度試してください。");
+  }
+}
+
+// ---------- 天気を教えて ----------
+function currentCoords() {
+  return new Promise((resolve, reject) => {
+    if (!("geolocation" in navigator)) { reject(new Error("no geo")); return; }
+    navigator.geolocation.getCurrentPosition(
+      pos => resolve({ lat: pos.coords.latitude, lon: pos.coords.longitude }),
+      err => reject(err),
+      { enableHighAccuracy: true, timeout: 12000, maximumAge: 60000 });
+  });
+}
+async function fetchWeather(lat, lon) {
+  const url = "https://api.open-meteo.com/v1/forecast?latitude=" + lat + "&longitude=" + lon +
+    "&current=temperature_2m,weather_code,precipitation,cloud_cover,is_day,wind_speed_10m&timezone=auto";
+  const res = await fetch(url);
+  if (!res.ok) throw new Error("weather failed");
+  const data = await res.json();
+  return data.current || null;
+}
+async function showWeather() {
+  if (busy) return;
+  busy = true; vibrate(60); setStatus("天気を調べています…");
+  speak("天気を調べています。少しお待ちください。");
+  let coords = null;
+  if (lastLocation && (Date.now() - lastLocation.time) < 30 * 60 * 1000) {
+    coords = { lat: lastLocation.lat, lon: lastLocation.lon };
+  } else {
+    try { coords = await currentCoords(); } catch(e) { coords = null; }
+  }
+  // カメラの空（外にいれば、その場の空の見え方も添える）
+  let skyText = null;
+  if (video.videoWidth) {
+    canvas.width = video.videoWidth; canvas.height = video.videoHeight;
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    skyText = classifySky(analyzeSky(ctx, canvas.width, canvas.height));
+  }
+  busy = false; setStatus("準備ができました"); vibrate([80,60,80]);
+  if (!coords) {
+    speak("場所が取れなかったので、天気は分かりませんでした。位置情報を許可して、もう一度押してください。" +
+      (skyText ? "カメラで見た空は、" + skyText + "。" : ""));
+    return;
+  }
+  try {
+    const current = await fetchWeather(coords.lat, coords.lon);
+    speak(buildWeatherSpeech(current, skyText));
+  } catch(e) {
+    speak("天気のデータが取れませんでした。ネットにつないで、もう一度試してください。" +
+      (skyText ? "カメラで見た空は、" + skyText + "。" : ""));
+  }
 }
 
 // ---------- 文字を読む（OCR） ----------
@@ -538,6 +938,10 @@ function toggleVoice() {
   recog.onresult = ev => {
     const said = ev.results[ev.results.length-1][0].transcript;
     if (/場所を共有|共有して|場所を送|助けて/.test(said)) shareLocation();
+    else if (/ボタン|家電|洗濯機|電子レンジ|レンジ/.test(said)) describeButtons();
+    else if (/スイッチ|小物|探して|さがして/.test(said)) findSmallThings();
+    else if (/細かく|くわしく|詳しく/.test(said)) describeDetailed();
+    else if (/天気|晴れ|雨|曇り|くもり/.test(said)) showWeather();
     else if (/近く|施設|駅|コンビニ|バス停/.test(said)) { if (lastLocation && lastLocation.places) speak(lastLocation.addressText + lastLocation.nearbyText); else getLocation(null); }
     else if (/ここはどこ|現在地|場所は|どこにいる/.test(said)) getLocation(null);
     else if (/文字|読んで|よんで/.test(said)) readText();
@@ -568,6 +972,10 @@ $("nearbyBtn").addEventListener("click", ev => {
     getLocation(null);
   }
 });
+$("weatherBtn").addEventListener("click", ev => { ev.stopPropagation(); greet(); showWeather(); });
+$("detailBtn").addEventListener("click", ev => { ev.stopPropagation(); greet(); describeDetailed(); });
+$("smallBtn").addEventListener("click", ev => { ev.stopPropagation(); greet(); findSmallThings(); });
+$("buttonsBtn").addEventListener("click", ev => { ev.stopPropagation(); greet(); describeButtons(); });
 $("lineShareBtn").addEventListener("click", ev => {
   ev.stopPropagation();
   if (!lastLocation) { speak("まず「ここはどこ」を押して、場所を調べてください。"); return; }
